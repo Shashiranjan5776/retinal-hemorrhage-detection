@@ -1,3 +1,4 @@
+import os
 import cv2
 import numpy as np
 import torch
@@ -82,20 +83,26 @@ class AttentionUNet(nn.Module):
         self.enc3 = DoubleConv(c2, c3)
         self.enc4 = DoubleConv(c3, c4, dropout=0.1)
         self.bottleneck = DoubleConv(c4, c5, dropout=0.2)
+
         self.pool = nn.MaxPool2d(2)
+
         self.up4 = nn.ConvTranspose2d(c5, c4, 2, stride=2)
         self.att4 = AttentionGate(c4, c4, c4 // 2)
         self.dec4 = DoubleConv(c5, c4)
+
         self.up3 = nn.ConvTranspose2d(c4, c3, 2, stride=2)
         self.att3 = AttentionGate(c3, c3, c3 // 2)
         self.dec3 = DoubleConv(c4, c3)
+
         self.up2 = nn.ConvTranspose2d(c3, c2, 2, stride=2)
         self.att2 = AttentionGate(c2, c2, c2 // 2)
         self.dec2 = DoubleConv(c3, c2)
+
         self.up1 = nn.ConvTranspose2d(c2, c1, 2, stride=2)
         self.att1 = AttentionGate(c1, c1, c1 // 2)
         self.dec1 = DoubleConv(c2, c1)
-        self.head = nn.Conv2d(c1, out_channels, 1)
+
+        self.final_conv = nn.Conv2d(c1, out_channels, 1)
 
     def forward(self, x):
         e1 = self.enc1(x)
@@ -103,16 +110,33 @@ class AttentionUNet(nn.Module):
         e3 = self.enc3(self.pool(e2))
         e4 = self.enc4(self.pool(e3))
         b = self.bottleneck(self.pool(e4))
-        d4 = self.up4(b); d4 = self.dec4(torch.cat([self.att4(d4, e4), d4], dim=1))
-        d3 = self.up3(d4); d3 = self.dec3(torch.cat([self.att3(d3, e3), d3], dim=1))
-        d2 = self.up2(d3); d2 = self.dec2(torch.cat([self.att2(d2, e2), d2], dim=1))
-        d1 = self.up1(d2); d1 = self.dec1(torch.cat([self.att1(d1, e1), d1], dim=1))
-        return self.head(d1)
 
-def load_trained_model(weights_path: str = "hemorrhage_unet.pth"):
-    model = AttentionUNet(in_channels=3, out_channels=1, base_ch=32).to(DEVICE)
-    ckpt = torch.load(weights_path, map_location=DEVICE, weights_only=False)
-    model.load_state_dict(ckpt["model_state_dict"])
+        d4 = self.up4(b)
+        x4 = self.att4(g=d4, x=e4)
+        d4 = self.dec4(torch.cat([x4, d4], dim=1))
+
+        d3 = self.up3(d4)
+        x3 = self.att3(g=d3, x=e3)
+        d3 = self.dec3(torch.cat([x3, d3], dim=1))
+
+        d2 = self.up2(d3)
+        x2 = self.att2(g=d2, x=e2)
+        d2 = self.dec2(torch.cat([x2, d2], dim=1))
+
+        d1 = self.up1(d2)
+        x1 = self.att1(g=d1, x=e1)
+        d1 = self.dec1(torch.cat([x1, d1], dim=1))
+
+        return self.final_conv(d1)
+
+def load_trained_model(weights_path="hemorrhage_unet.pth"):
+    model = AttentionUNet()
+    if os.path.exists(weights_path):
+        ckpt = torch.load(weights_path, map_location=DEVICE, weights_only=False)
+        if isinstance(ckpt, dict) and "model_state_dict" in ckpt:
+            model.load_state_dict(ckpt["model_state_dict"])
+        elif isinstance(ckpt, dict):
+            model.load_state_dict(ckpt)
     model.eval()
     return model
 
@@ -122,25 +146,27 @@ def localize_hemorrhages(image_rgb: np.ndarray, model_obj, threshold: float = 0.
     with torch.no_grad():
         prob_map = torch.sigmoid(model_obj(x)).squeeze().cpu().numpy()
 
-    masked_prob = prob_map * (fov_mask > 0).astype(np.float32)
-    opened = cv2.morphologyEx(
-        (masked_prob >= threshold).astype(np.uint8),
-        cv2.MORPH_OPEN,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
-    )
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(opened, connectivity=8)
-    clean_mask = np.zeros_like(opened, dtype=np.uint8)
-    lesions = []
+    masked_prob = prob_map * fov_mask
+    binary_mask = (masked_prob >= threshold).astype(np.uint8)
 
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    clean_mask = cv2.morphologyEx(binary_mask, cv2.MORPH_OPEN, kernel)
+
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(clean_mask)
+
+    lesions = []
     for cid in range(1, num_labels):
         area = int(stats[cid, cv2.CC_STAT_AREA])
         if area < min_area_px:
+            clean_mask[labels == cid] = 0
             continue
-        x0, y0, w0, h0 = int(stats[cid, 0]), int(stats[cid, 1]), int(stats[cid, 2]), int(stats[cid, 3])
         comp = labels == cid
-        clean_mask[comp] = 1
-        conf = float(masked_prob[comp].mean())
-        size_cat = "Dot / Small" if area < 120 else ("Blot / Medium" if area < 500 else "Large / Flame")
+        conf = float(masked_prob[comp].mean()) if comp.any() else 0.0
+        x0 = int(stats[cid, cv2.CC_STAT_LEFT])
+        y0 = int(stats[cid, cv2.CC_STAT_TOP])
+        w0 = int(stats[cid, cv2.CC_STAT_WIDTH])
+        h0 = int(stats[cid, cv2.CC_STAT_HEIGHT])
+        size_cat = "Punctate / Dot" if area < 50 else ("Flame / Blot" if area < 200 else "Preretinal / Large")
         lesions.append({
             "ID": len(lesions) + 1,
             "Type": size_cat,
@@ -158,6 +184,7 @@ def localize_hemorrhages(image_rgb: np.ndarray, model_obj, threshold: float = 0.
     red[:, :, 0], red[:, :, 1], red[:, :, 2] = 230, 35, 60
     m_bool = clean_mask > 0
     overlay[m_bool] = (0.55 * overlay[m_bool] + 0.45 * red[m_bool]).astype(np.uint8)
+
     cnts, _ = cv2.findContours(clean_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(overlay, cnts, -1, (0, 255, 160), 1)
 
@@ -167,5 +194,9 @@ def localize_hemorrhages(image_rgb: np.ndarray, model_obj, threshold: float = 0.
         cv2.putText(overlay, f"H{les['ID']} ({les['Confidence']:.2f})", (max(0, x0 - 3), max(12, y0 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 240, 120), 1, cv2.LINE_AA)
 
     affected_pct = round((int(clean_mask.sum()) / max(int((fov_mask > 0).sum()), 1)) * 100.0, 3)
-    summary = {"lesion_count": len(lesions), "affected_retinal_area_pct": affected_pct}
+    summary = {
+        "lesion_count": len(lesions),
+        "affected_retinal_area_pct": affected_pct,
+    }
+
     return resized, enhanced, heatmap, overlay, lesions, summary
