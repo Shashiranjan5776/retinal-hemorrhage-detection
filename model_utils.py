@@ -42,53 +42,84 @@ def preprocess_retinal_image(image_rgb: np.ndarray, img_size: int = IMG_SIZE):
     return resized_rgb, enhanced_rgb, fov_mask
 
 class DoubleConv(nn.Module):
-    def __init__(self, in_ch, out_ch, dropout=0.0):
+    def __init__(self, in_channels, out_channels):
         super().__init__()
-        layers = [
-            nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False),
-            nn.BatchNorm2d(out_ch),
+        self.net = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, 3, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels),
             nn.ReLU(inplace=True),
-            nn.Conv2d(out_ch, out_ch, 3, padding=1, bias=False),
-            nn.BatchNorm2d(out_ch),
-            nn.ReLU(inplace=True),
-        ]
-        if dropout > 0:
-            layers.append(nn.Dropout2d(dropout))
-        self.block = nn.Sequential(*layers)
+            nn.Conv2d(out_channels, out_channels, 3, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True)
+        )
 
     def forward(self, x):
-        return self.block(x)
+        return self.net(x)
+
+class DownBlock(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+        self.conv = DoubleConv(in_channels, out_channels)
+        self.pool = nn.MaxPool2d(2)
+
+    def forward(self, x):
+        return self.conv(x), self.pool(x)
+
+class UpBlock(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+        self.up = nn.ConvTranspose2d(in_channels, out_channels, kernel_size=2, stride=2)
+        self.conv = DoubleConv(in_channels, out_channels)
+
+    def forward(self, x1, x2):
+        x1 = self.up(x1)
+        diff_y = x2.size()[2] - x1.size()[2]
+        diff_x = x2.size()[3] - x1.size()[3]
+        x1 = F.pad(x1, [diff_x // 2, diff_x - diff_x // 2, diff_y // 2, diff_y - diff_y // 2])
+        x = torch.cat([x2, x1], dim=1)
+        return self.conv(x)
 
 class AttentionGate(nn.Module):
-    def __init__(self, gate_ch, skip_ch, inter_ch):
+    def __init__(self, F_g, F_l, F_int):
         super().__init__()
-        self.w_g = nn.Sequential(nn.Conv2d(gate_ch, inter_ch, 1, bias=False), nn.BatchNorm2d(inter_ch))
-        self.w_x = nn.Sequential(nn.Conv2d(skip_ch, inter_ch, 1, bias=False), nn.BatchNorm2d(inter_ch))
-        self.psi = nn.Sequential(nn.Conv2d(inter_ch, 1, 1, bias=True), nn.BatchNorm2d(1), nn.Sigmoid())
+        self.W_g = nn.Sequential(
+            nn.Conv2d(F_g, F_int, kernel_size=1, stride=1, padding=0, bias=True),
+            nn.BatchNorm2d(F_int)
+        )
+        self.W_x = nn.Sequential(
+            nn.Conv2d(F_l, F_int, kernel_size=1, stride=1, padding=0, bias=True),
+            nn.BatchNorm2d(F_int)
+        )
+        self.psi = nn.Sequential(
+            nn.Conv2d(F_int, 1, kernel_size=1, stride=1, padding=0, bias=True),
+            nn.BatchNorm2d(1),
+            nn.Sigmoid()
+        )
         self.relu = nn.ReLU(inplace=True)
 
     def forward(self, g, x):
-        g1 = self.w_g(g)
-        x1 = self.w_x(x)
-        if g1.shape[2:] != x1.shape[2:]:
-            g1 = F.interpolate(g1, size=x1.shape[2:], mode="bilinear", align_corners=False)
-        return x * self.psi(self.relu(g1 + x1))
+        g1 = self.W_g(g)
+        x1 = self.W_x(x)
+        psi = self.relu(g1 + x1)
+        psi = self.psi(psi)
+        return x * psi
 
 class AttentionUNet(nn.Module):
-    def __init__(self, in_channels=3, out_channels=1, base_ch=32):
+    def __init__(self, in_channels=3, out_channels=1, features=[64, 128, 256, 512]):
         super().__init__()
-        c1, c2, c3, c4, c5 = base_ch, base_ch * 2, base_ch * 4, base_ch * 8, base_ch * 16
+        c1, c2, c3, c4 = features
+
         self.enc1 = DoubleConv(in_channels, c1)
         self.enc2 = DoubleConv(c1, c2)
         self.enc3 = DoubleConv(c2, c3)
-        self.enc4 = DoubleConv(c3, c4, dropout=0.1)
-        self.bottleneck = DoubleConv(c4, c5, dropout=0.2)
+        self.enc4 = DoubleConv(c3, c4)
 
         self.pool = nn.MaxPool2d(2)
+        self.bottleneck = DoubleConv(c4, c4 * 2)
 
-        self.up4 = nn.ConvTranspose2d(c5, c4, 2, stride=2)
+        self.up4 = nn.ConvTranspose2d(c4 * 2, c4, 2, stride=2)
         self.att4 = AttentionGate(c4, c4, c4 // 2)
-        self.dec4 = DoubleConv(c5, c4)
+        self.dec4 = DoubleConv(c4 * 2, c4)
 
         self.up3 = nn.ConvTranspose2d(c4, c3, 2, stride=2)
         self.att3 = AttentionGate(c3, c3, c3 // 2)
@@ -102,7 +133,7 @@ class AttentionUNet(nn.Module):
         self.att1 = AttentionGate(c1, c1, c1 // 2)
         self.dec1 = DoubleConv(c2, c1)
 
-        self.final_conv = nn.Conv2d(c1, out_channels, 1)
+        self.head = nn.Conv2d(c1, out_channels, 1)
 
     def forward(self, x):
         e1 = self.enc1(x)
@@ -127,7 +158,7 @@ class AttentionUNet(nn.Module):
         x1 = self.att1(g=d1, x=e1)
         d1 = self.dec1(torch.cat([x1, d1], dim=1))
 
-        return self.final_conv(d1)
+        return self.head(d1)
 
 def load_trained_model(weights_path="hemorrhage_unet.pth"):
     model = AttentionUNet()
@@ -137,66 +168,8 @@ def load_trained_model(weights_path="hemorrhage_unet.pth"):
             model.load_state_dict(ckpt["model_state_dict"])
         elif isinstance(ckpt, dict):
             model.load_state_dict(ckpt)
+        else:
+            model.load_state_dict(ckpt)
+    model.to(DEVICE)
     model.eval()
     return model
-
-def localize_hemorrhages(image_rgb: np.ndarray, model_obj, threshold: float = 0.5, min_area_px: int = 20):
-    resized, enhanced, fov_mask = preprocess_retinal_image(image_rgb, img_size=IMG_SIZE)
-    x = torch.from_numpy(np.transpose(enhanced.astype(np.float32) / 255.0, (2, 0, 1))).unsqueeze(0).to(DEVICE)
-    with torch.no_grad():
-        prob_map = torch.sigmoid(model_obj(x)).squeeze().cpu().numpy()
-
-    masked_prob = prob_map * fov_mask
-    binary_mask = (masked_prob >= threshold).astype(np.uint8)
-
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    clean_mask = cv2.morphologyEx(binary_mask, cv2.MORPH_OPEN, kernel)
-
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(clean_mask)
-
-    lesions = []
-    for cid in range(1, num_labels):
-        area = int(stats[cid, cv2.CC_STAT_AREA])
-        if area < min_area_px:
-            clean_mask[labels == cid] = 0
-            continue
-        comp = labels == cid
-        conf = float(masked_prob[comp].mean()) if comp.any() else 0.0
-        x0 = int(stats[cid, cv2.CC_STAT_LEFT])
-        y0 = int(stats[cid, cv2.CC_STAT_TOP])
-        w0 = int(stats[cid, cv2.CC_STAT_WIDTH])
-        h0 = int(stats[cid, cv2.CC_STAT_HEIGHT])
-        size_cat = "Punctate / Dot" if area < 50 else ("Flame / Blot" if area < 200 else "Preretinal / Large")
-        lesions.append({
-            "ID": len(lesions) + 1,
-            "Type": size_cat,
-            "Confidence": round(conf, 3),
-            "Area (px)": area,
-            "BBox [x, y, w, h]": str([x0, y0, w0, h0]),
-        })
-
-    heat_rgb = cv2.cvtColor(cv2.applyColorMap(np.clip(masked_prob * 255, 0, 255).astype(np.uint8), cv2.COLORMAP_JET), cv2.COLOR_BGR2RGB)
-    w_blend = np.clip(masked_prob, 0, 1)[..., None] * 0.45
-    heatmap = np.clip(resized * (1 - w_blend) + heat_rgb * w_blend, 0, 255).astype(np.uint8)
-
-    overlay = resized.copy()
-    red = np.zeros_like(overlay)
-    red[:, :, 0], red[:, :, 1], red[:, :, 2] = 230, 35, 60
-    m_bool = clean_mask > 0
-    overlay[m_bool] = (0.55 * overlay[m_bool] + 0.45 * red[m_bool]).astype(np.uint8)
-
-    cnts, _ = cv2.findContours(clean_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    cv2.drawContours(overlay, cnts, -1, (0, 255, 160), 1)
-
-    for les in lesions:
-        x0, y0, w0, h0 = eval(les["BBox [x, y, w, h]"])
-        cv2.rectangle(overlay, (max(0, x0 - 3), max(0, y0 - 3)), (min(IMG_SIZE - 1, x0 + w0 + 3), min(IMG_SIZE - 1, y0 + h0 + 3)), (255, 220, 40), 1)
-        cv2.putText(overlay, f"H{les['ID']} ({les['Confidence']:.2f})", (max(0, x0 - 3), max(12, y0 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 240, 120), 1, cv2.LINE_AA)
-
-    affected_pct = round((int(clean_mask.sum()) / max(int((fov_mask > 0).sum()), 1)) * 100.0, 3)
-    summary = {
-        "lesion_count": len(lesions),
-        "affected_retinal_area_pct": affected_pct,
-    }
-
-    return resized, enhanced, heatmap, overlay, lesions, summary
